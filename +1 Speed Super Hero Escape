@@ -1,0 +1,794 @@
+local CONFIG = {
+    -- <<<<< Nombre del juego que se muestra en el menú
+    NOMBRE_JUEGO = "+1 Speed Super Hero Escape",
+
+    -- <<<<< Tiempo en segundos para el bucle del AutoFarm
+    TIEMPO_FARMEO = 1,
+
+    -- <<<<< RUTA DEL OBJETIVO (escríbela como string, ej: "Workspace.WinPads.NormalPads.8")
+    -- Si prefieres usar POSICIÓN, deja esto vacío: RUTA_OBJETIVO = ""
+    -- Puedes usar puntos (.) o barras (/) como separadores
+    RUTA_OBJETIVO = "",
+
+    -- <<<<< POSICIÓN DEL OBJETIVO (escríbela como "X, Y, Z")
+    -- Si dejaste RUTA_OBJETIVO vacío, se usará esta posición
+    -- Ejemplo: "-63.61328125, 226.10317993164062, 4063.011962890625"
+    POSICION_OBJETIVO = "-63.61328125, 226.10317993164062, 4063.011962890625",
+}
+
+-- =============================================================================
+-- FUNCIÓN PARA CONVERTIR STRING DE RUTA A OBJETO
+-- =============================================================================
+local function obtenerObjetoDesdeRuta(rutaString)
+    if not rutaString or rutaString == "" then
+        return nil
+    end
+
+    rutaString = rutaString:gsub("/", ".")
+
+    local partes = {}
+    for parte in rutaString:gmatch("[^.]+") do
+        table.insert(partes, parte)
+    end
+
+    if #partes == 0 then
+        return nil
+    end
+
+    local objetoActual
+    local primeraParte = partes[1]:lower()
+
+    if primeraParte == "workspace" or primeraParte == "game.workspace" then
+        objetoActual = workspace
+        table.remove(partes, 1)
+    elseif primeraParte == "game" then
+        objetoActual = game
+        table.remove(partes, 1)
+    else
+        objetoActual = workspace
+    end
+
+    for _, nombre in ipairs(partes) do
+        if not objetoActual then
+            return nil
+        end
+
+        local encontrado = objetoActual:FindFirstChild(nombre)
+
+        if not encontrado then
+            local numero = tonumber(nombre)
+            if numero then
+                local hijos = objetoActual:GetChildren()
+                if hijos[numero] then
+                    encontrado = hijos[numero]
+                end
+            end
+        end
+
+        objetoActual = encontrado
+    end
+
+    return objetoActual
+end
+
+-- =============================================================================
+-- FUNCIÓN PARA CONVERTIR STRING DE POSICIÓN A VECTOR3
+-- =============================================================================
+local function obtenerPosicionDesdeString(posString)
+    if not posString or posString == "" then
+        return nil
+    end
+
+    local numeros = {}
+    for num in posString:gmatch("[%-]?[%d]+%.?[%d]*") do
+        table.insert(numeros, tonumber(num))
+    end
+
+    if #numeros >= 3 then
+        return Vector3.new(numeros[1], numeros[2], numeros[3])
+    end
+
+    return nil
+end
+
+-- =============================================================================
+-- FUNCIÓN PARA OBTENER LA POSICIÓN DE DESTINO (RUTA O POSICIÓN)
+-- =============================================================================
+local function obtenerDestino()
+    if CONFIG.RUTA_OBJETIVO and CONFIG.RUTA_OBJETIVO ~= "" then
+        local objeto = obtenerObjetoDesdeRuta(CONFIG.RUTA_OBJETIVO)
+        if objeto and objeto:IsA("BasePart") then
+            return objeto.CFrame
+        end
+    end
+
+    if CONFIG.POSICION_OBJETIVO and CONFIG.POSICION_OBJETIVO ~= "" then
+        local pos = obtenerPosicionDesdeString(CONFIG.POSICION_OBJETIVO)
+        if pos then
+            return CFrame.new(pos)
+        end
+    end
+
+    return nil
+end
+
+-- =============================================================================
+-- SISTEMA ANTI-AFK
+-- =============================================================================
+pcall(function()
+    local coreGui = game:GetService("CoreGui")
+    if coreGui:FindFirstChild("RobloxGui") then
+        local networkPause = coreGui.RobloxGui:FindFirstChild("CoreScripts/NetworkPause")
+        if networkPause then
+            networkPause:Destroy()
+        end
+    end
+end)
+
+local VirtualUser = game:GetService("VirtualUser")
+game:GetService("Players").LocalPlayer.Idled:Connect(function()
+    VirtualUser:CaptureController()
+    VirtualUser:ClickButton2(Vector2.new(0, 0))
+end)
+
+-- =============================================================================
+-- SERVICIOS Y VARIABLES
+-- =============================================================================
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local Lighting = game:GetService("Lighting")
+local RunService = game:GetService("RunService")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+local farmActivo = false
+local farmConnection = nil
+local minimizado = false
+local fpsBoosterActivo = false
+local fpsBoosterConexion = nil
+
+-- Guardar estado original para restaurar correctamente
+local estadoOriginal = {
+    globalShadows = Lighting.GlobalShadows,
+    fogEnd = Lighting.FogEnd,
+    brightness = Lighting.Brightness,
+    outdoorAmbient = Lighting.OutdoorAmbient,
+    ambient = Lighting.Ambient,
+    efectos = {},
+    terrain = {},
+}
+
+-- Limpiar menú anterior si existe
+if PlayerGui:FindFirstChild("ThiAezMenuGui") then
+    PlayerGui.ThiAezMenuGui:Destroy()
+end
+
+-- =============================================================================
+-- SISTEMA DE NOTIFICACIONES
+-- =============================================================================
+local function crearNotificacion(mensaje, tipo)
+    tipo = tipo or "info"
+
+    local colores = {
+        info = Color3.fromRGB(60, 150, 255),
+        exito = Color3.fromRGB(50, 200, 80),
+        error = Color3.fromRGB(255, 60, 60),
+        advertencia = Color3.fromRGB(255, 180, 40),
+    }
+
+    local notifGui = Instance.new("ScreenGui")
+    notifGui.Name = "ThiAezNotif_" .. tostring(tick())
+    notifGui.ResetOnSpawn = false
+    notifGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    notifGui.Parent = PlayerGui
+
+    local notifFrame = Instance.new("Frame")
+    notifFrame.Size = UDim2.new(0, 280, 0, 50)
+    notifFrame.Position = UDim2.new(1, 20, 0.85, 0)
+    notifFrame.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+    notifFrame.BackgroundTransparency = 0.05
+    notifFrame.BorderSizePixel = 0
+    notifFrame.Parent = notifGui
+
+    local notifCorner = Instance.new("UICorner")
+    notifCorner.CornerRadius = UDim.new(0, 8)
+    notifCorner.Parent = notifFrame
+
+    local notifStroke = Instance.new("UIStroke")
+    notifStroke.Color = colores[tipo] or colores.info
+    notifStroke.Thickness = 2
+    notifStroke.Transparency = 0.3
+    notifStroke.Parent = notifFrame
+
+    local colorBar = Instance.new("Frame")
+    colorBar.Size = UDim2.new(0, 4, 1, 0)
+    colorBar.BackgroundColor3 = colores[tipo] or colores.info
+    colorBar.BorderSizePixel = 0
+    colorBar.Parent = notifFrame
+
+    local colorBarCorner = Instance.new("UICorner")
+    colorBarCorner.CornerRadius = UDim.new(0, 8)
+    colorBarCorner.Parent = colorBar
+
+    local iconoLabel = Instance.new("TextLabel")
+    iconoLabel.Size = UDim2.new(0, 30, 0, 30)
+    iconoLabel.Position = UDim2.new(0, 12, 0.5, -15)
+    iconoLabel.BackgroundTransparency = 1
+    iconoLabel.Font = Enum.Font.GothamBold
+    iconoLabel.TextSize = 20
+    iconoLabel.TextColor3 = colores[tipo] or colores.info
+    iconoLabel.Parent = notifFrame
+
+    local iconos = {
+        info = "ℹ",
+        exito = "✓",
+        error = "✕",
+        advertencia = "⚠",
+    }
+    iconoLabel.Text = iconos[tipo] or "ℹ"
+
+    local mensajeLabel = Instance.new("TextLabel")
+    mensajeLabel.Size = UDim2.new(1, -60, 1, -10)
+    mensajeLabel.Position = UDim2.new(0, 48, 0, 5)
+    mensajeLabel.BackgroundTransparency = 1
+    mensajeLabel.Font = Enum.Font.GothamMedium
+    mensajeLabel.TextSize = 13
+    mensajeLabel.TextColor3 = Color3.fromRGB(230, 230, 230)
+    mensajeLabel.TextWrapped = true
+    mensajeLabel.TextXAlignment = Enum.TextXAlignment.Left
+    mensajeLabel.Text = mensaje
+    mensajeLabel.Parent = notifFrame
+
+    notifFrame:TweenPosition(UDim2.new(1, -300, 0.85, 0), Enum.EasingDirection.Out, Enum.EasingStyle.Quart, 0.4, true)
+
+    task.delay(3, function()
+        notifFrame:TweenPosition(UDim2.new(1, 20, 0.85, 0), Enum.EasingDirection.In, Enum.EasingStyle.Quart, 0.3, true, function()
+            notifGui:Destroy()
+        end)
+    end)
+end
+
+-- =============================================================================
+-- FPS BOOSTER (BOTÓN TOGGLE)
+-- =============================================================================
+local function activarFPSBooster()
+    local Terrain = workspace:FindFirstChildOfClass("Terrain")
+
+    -- Guardar estado original ANTES de modificar
+    estadoOriginal.globalShadows = Lighting.GlobalShadows
+    estadoOriginal.fogEnd = Lighting.FogEnd
+    estadoOriginal.brightness = Lighting.Brightness
+    estadoOriginal.outdoorAmbient = Lighting.OutdoorAmbient
+    estadoOriginal.ambient = Lighting.Ambient
+
+    -- Guardar estado de efectos de lighting
+    estadoOriginal.efectos = {}
+    for _, efecto in ipairs(Lighting:GetDescendants()) do
+        pcall(function()
+            if efecto:IsA("BlurEffect") or efecto:IsA("SunRaysEffect") or
+               efecto:IsA("ColorCorrectionEffect") or efecto:IsA("BloomEffect") or
+               efecto:IsA("DepthOfFieldEffect") or efecto:IsA("Atmosphere") then
+                estadoOriginal.efectos[efecto] = {
+                    enabled = efecto.Enabled,
+                    size = efecto:IsA("BlurEffect") and efecto.Size or nil,
+                    farIntensity = efecto:IsA("DepthOfFieldEffect") and efecto.FarIntensity or nil,
+                    nearIntensity = efecto:IsA("DepthOfFieldEffect") and efecto.NearIntensity or nil,
+                    focusDistance = efecto:IsA("DepthOfFieldEffect") and efecto.FocusDistance or nil,
+                    inFocusRadius = efecto:IsA("DepthOfFieldEffect") and efecto.InFocusRadius or nil,
+                }
+                efecto.Enabled = false
+            end
+        end)
+    end
+
+    -- Guardar estado del terreno
+    if Terrain then
+        pcall(function()
+            estadoOriginal.terrain = {
+                waterWaveSize = Terrain.WaterWaveSize,
+                waterWaveSpeed = Terrain.WaterWaveSpeed,
+                waterReflectance = Terrain.WaterReflectance,
+                waterTransparency = Terrain.WaterTransparency,
+                decoration = Terrain.Decoration,
+            }
+            Terrain.WaterWaveSize = 0
+            Terrain.WaterWaveSpeed = 0
+            Terrain.WaterReflectance = 0
+            Terrain.WaterTransparency = 0
+            Terrain.Decoration = false
+        end)
+    end
+
+    -- 1. Configuración de renderizado
+    pcall(function()
+        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+        settings().Rendering.MeshPartDetailLevel = Enum.MeshPartDetailLevel.Level04
+    end)
+
+    -- 2. Iluminación optimizada
+    pcall(function()
+        Lighting.GlobalShadows = false
+        Lighting.FogEnd = 9e9
+        Lighting.Brightness = 1
+        Lighting.OutdoorAmbient = Color3.fromRGB(128, 128, 128)
+        Lighting.Ambient = Color3.fromRGB(128, 128, 128)
+    end)
+
+    -- 3. Optimizar partes existentes
+    local function optimizarParte(v)
+        pcall(function()
+            if v:IsA("BasePart") and not v:IsDescendantOf(LocalPlayer.Character) then
+                v.Material = Enum.Material.Plastic
+                v.Reflectance = 0
+                if v:IsA("MeshPart") then
+                    v.TextureID = ""
+                end
+            elseif v:IsA("Decal") or v:IsA("Texture") then
+                v.Transparency = 1
+            elseif v:IsA("ParticleEmitter") or v:IsA("Trail") or
+                   v:IsA("Smoke") or v:IsA("Fire") or v:IsA("Sparkles") then
+                v.Enabled = false
+            elseif v:IsA("PointLight") or v:IsA("SpotLight") or v:IsA("SurfaceLight") then
+                v.Enabled = false
+            elseif v:IsA("Sound") then
+                v.Volume = 0
+            elseif v:IsA("BillboardGui") or v:IsA("SurfaceGui") then
+                v.Enabled = false
+            elseif v:IsA("Beam") then
+                v.Enabled = false
+            elseif v:IsA("SurfaceAppearance") then
+                v:Destroy()
+            end
+        end)
+    end
+
+    for _, v in ipairs(workspace:GetDescendants()) do
+        optimizarParte(v)
+    end
+
+    -- 4. Listener para nuevas partes
+    fpsBoosterConexion = workspace.DescendantAdded:Connect(function(v)
+        task.wait(0.1)
+        optimizarParte(v)
+    end)
+
+    -- 5. Desactivar animaciones de otros jugadores
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            pcall(function()
+                local char = player.Character
+                if char then
+                    local humanoid = char:FindFirstChildOfClass("Humanoid")
+                    if humanoid then
+                        humanoid:WaitForChild("Animator", 1)
+                        for _, animTrack in ipairs(humanoid:GetPlayingAnimationTracks()) do
+                            animTrack:Stop()
+                        end
+                    end
+                end
+            end)
+        end
+    end
+
+    -- 6. Limpieza periódica
+    task.spawn(function()
+        while fpsBoosterActivo do
+            task.wait(30)
+            if not fpsBoosterActivo then break end
+            for _, v in ipairs(workspace:GetDescendants()) do
+                if v:IsA("ParticleEmitter") or v:IsA("Trail") or
+                   v:IsA("Smoke") or v:IsA("Fire") or v:IsA("Sparkles") then
+                    pcall(function() v.Enabled = false end)
+                end
+            end
+        end
+    end)
+
+    crearNotificacion("FPS Booster activado! Gráficos reducidos.", "exito")
+end
+
+local function desactivarFPSBooster()
+    if fpsBoosterConexion then
+        pcall(function()
+            fpsBoosterConexion:Disconnect()
+        end)
+        fpsBoosterConexion = nil
+    end
+
+    -- Restaurar iluminación original
+    pcall(function()
+        Lighting.GlobalShadows = estadoOriginal.globalShadows
+        Lighting.FogEnd = estadoOriginal.fogEnd
+        Lighting.Brightness = estadoOriginal.brightness
+        Lighting.OutdoorAmbient = estadoOriginal.outdoorAmbient
+        Lighting.Ambient = estadoOriginal.ambient
+    end)
+
+    -- Restaurar efectos de lighting con sus valores originales
+    for efecto, datos in pairs(estadoOriginal.efectos) do
+        pcall(function()
+            if efecto and efecto.Parent then
+                efecto.Enabled = datos.enabled
+                if datos.size ~= nil then
+                    efecto.Size = datos.size
+                end
+                if datos.farIntensity ~= nil then
+                    efecto.FarIntensity = datos.farIntensity
+                end
+                if datos.nearIntensity ~= nil then
+                    efecto.NearIntensity = datos.nearIntensity
+                end
+                if datos.focusDistance ~= nil then
+                    efecto.FocusDistance = datos.focusDistance
+                end
+                if datos.inFocusRadius ~= nil then
+                    efecto.InFocusRadius = datos.inFocusRadius
+                end
+            end
+        end)
+    end
+
+    -- Restaurar terreno
+    local Terrain = workspace:FindFirstChildOfClass("Terrain")
+    if Terrain and estadoOriginal.terrain then
+        pcall(function()
+            Terrain.WaterWaveSize = estadoOriginal.terrain.waterWaveSize
+            Terrain.WaterWaveSpeed = estadoOriginal.terrain.waterWaveSpeed
+            Terrain.WaterReflectance = estadoOriginal.terrain.waterReflectance
+            Terrain.WaterTransparency = estadoOriginal.terrain.waterTransparency
+            Terrain.Decoration = estadoOriginal.terrain.decoration
+        end)
+    end
+
+    -- Reactivar partículas, luces, etc.
+    for _, v in ipairs(workspace:GetDescendants()) do
+        pcall(function()
+            if v:IsA("ParticleEmitter") or v:IsA("Trail") or
+               v:IsA("Smoke") or v:IsA("Fire") or v:IsA("Sparkles") then
+                v.Enabled = true
+            elseif v:IsA("PointLight") or v:IsA("SpotLight") or v:IsA("SurfaceLight") then
+                v.Enabled = true
+            elseif v:IsA("BillboardGui") or v:IsA("SurfaceGui") then
+                v.Enabled = true
+            elseif v:IsA("Beam") then
+                v.Enabled = true
+            elseif v:IsA("Decal") or v:IsA("Texture") then
+                v.Transparency = 0
+            elseif v:IsA("Sound") then
+                v.Volume = 0.5
+            end
+        end)
+    end
+
+    crearNotificacion("FPS Booster desactivado. Gráficos restaurados.", "info")
+end
+
+-- =============================================================================
+-- CREACIÓN DE LA INTERFAZ
+-- =============================================================================
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "ThiAezMenuGui"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent = PlayerGui
+
+-- Marco Principal
+local MainFrame = Instance.new("Frame")
+MainFrame.Name = "MainFrame"
+MainFrame.Size = UDim2.new(0, 340, 0, 320)
+MainFrame.Position = UDim2.new(0.5, -170, 0.4, -160)
+MainFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+MainFrame.BackgroundTransparency = 0.1
+MainFrame.BorderSizePixel = 0
+MainFrame.ClipsDescendants = true
+MainFrame.Parent = ScreenGui
+
+-- Esquinas redondeadas
+local UICorner = Instance.new("UICorner")
+UICorner.CornerRadius = UDim.new(0, 10)
+UICorner.Parent = MainFrame
+
+-- Borde
+local UIStroke = Instance.new("UIStroke")
+UIStroke.Color = Color3.fromRGB(60, 60, 75)
+UIStroke.Thickness = 1.5
+UIStroke.Transparency = 0.2
+UIStroke.Parent = MainFrame
+
+-- Barra de Título
+local TitleBar = Instance.new("Frame")
+TitleBar.Name = "TitleBar"
+TitleBar.Size = UDim2.new(1, 0, 0, 50)
+TitleBar.BackgroundTransparency = 1
+TitleBar.Parent = MainFrame
+
+-- Título
+local TitleLabel = Instance.new("TextLabel")
+TitleLabel.Name = "TitleLabel"
+TitleLabel.Size = UDim2.new(1, -50, 0, 22)
+TitleLabel.Position = UDim2.new(0, 15, 0, 6)
+TitleLabel.Text = "ThiAez Menu"
+TitleLabel.Font = Enum.Font.GothamBold
+TitleLabel.TextSize = 17
+TitleLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+TitleLabel.BackgroundTransparency = 1
+TitleLabel.Parent = TitleBar
+
+-- Nombre del juego
+local GameLabel = Instance.new("TextLabel")
+GameLabel.Name = "GameLabel"
+GameLabel.Size = UDim2.new(1, -50, 0, 16)
+GameLabel.Position = UDim2.new(0, 15, 0, 26)
+GameLabel.Text = "Game: " .. CONFIG.NOMBRE_JUEGO
+GameLabel.Font = Enum.Font.GothamMedium
+GameLabel.TextSize = 11
+GameLabel.TextColor3 = Color3.fromRGB(150, 150, 170)
+GameLabel.TextXAlignment = Enum.TextXAlignment.Left
+GameLabel.BackgroundTransparency = 1
+GameLabel.Parent = TitleBar
+
+-- Botón Minimizar
+local MinimizeBtn = Instance.new("TextButton")
+MinimizeBtn.Name = "MinimizeBtn"
+MinimizeBtn.Size = UDim2.new(0, 30, 0, 30)
+MinimizeBtn.Position = UDim2.new(1, -38, 0, 10)
+MinimizeBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+MinimizeBtn.BackgroundTransparency = 0.3
+MinimizeBtn.Text = "_"
+MinimizeBtn.Font = Enum.Font.GothamBold
+MinimizeBtn.TextSize = 16
+MinimizeBtn.TextColor3 = Color3.fromRGB(200, 200, 200)
+MinimizeBtn.AutoButtonColor = false
+MinimizeBtn.Parent = TitleBar
+
+local MinCorner = Instance.new("UICorner")
+MinCorner.CornerRadius = UDim.new(0, 6)
+MinCorner.Parent = MinimizeBtn
+
+-- Línea Divisoria
+local Divider = Instance.new("Frame")
+Divider.Size = UDim2.new(1, -20, 0, 1)
+Divider.Position = UDim2.new(0, 10, 0, 50)
+Divider.BackgroundColor3 = Color3.fromRGB(50, 50, 60)
+Divider.BackgroundTransparency = 0.4
+Divider.BorderSizePixel = 0
+Divider.Parent = MainFrame
+
+-- Contenedor de Contenido
+local ContentFrame = Instance.new("Frame")
+ContentFrame.Name = "ContentFrame"
+ContentFrame.Size = UDim2.new(1, 0, 1, -50)
+ContentFrame.Position = UDim2.new(0, 0, 0, 50)
+ContentFrame.BackgroundTransparency = 1
+ContentFrame.Parent = MainFrame
+
+-- Botón AutoWin
+local AutoWinBtn = Instance.new("TextButton")
+AutoWinBtn.Name = "AutoWinBtn"
+AutoWinBtn.Size = UDim2.new(1, -40, 0, 45)
+AutoWinBtn.Position = UDim2.new(0, 20, 0, 20)
+AutoWinBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+AutoWinBtn.BackgroundTransparency = 0.2
+AutoWinBtn.Text = "AutoWin: OFF"
+AutoWinBtn.Font = Enum.Font.GothamBold
+AutoWinBtn.TextSize = 14
+AutoWinBtn.TextColor3 = Color3.fromRGB(220, 220, 220)
+AutoWinBtn.AutoButtonColor = false
+AutoWinBtn.Parent = ContentFrame
+
+local BtnCorner = Instance.new("UICorner")
+BtnCorner.CornerRadius = UDim.new(0, 8)
+BtnCorner.Parent = AutoWinBtn
+
+local BtnStroke = Instance.new("UIStroke")
+BtnStroke.Color = Color3.fromRGB(70, 70, 85)
+BtnStroke.Thickness = 1
+BtnStroke.Parent = AutoWinBtn
+
+-- Botón FPS Booster
+local FPSBtn = Instance.new("TextButton")
+FPSBtn.Name = "FPSBtn"
+FPSBtn.Size = UDim2.new(1, -40, 0, 45)
+FPSBtn.Position = UDim2.new(0, 20, 0, 75)
+FPSBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+FPSBtn.BackgroundTransparency = 0.2
+FPSBtn.Text = "FPS Booster: OFF"
+FPSBtn.Font = Enum.Font.GothamBold
+FPSBtn.TextSize = 14
+FPSBtn.TextColor3 = Color3.fromRGB(220, 220, 220)
+FPSBtn.AutoButtonColor = false
+FPSBtn.Parent = ContentFrame
+
+local FPSCorner = Instance.new("UICorner")
+FPSCorner.CornerRadius = UDim.new(0, 8)
+FPSCorner.Parent = FPSBtn
+
+local FPSStroke = Instance.new("UIStroke")
+FPSStroke.Color = Color3.fromRGB(70, 70, 85)
+FPSStroke.Thickness = 1
+FPSStroke.Parent = FPSBtn
+
+-- Etiqueta de Advertencia
+local WarningLabel = Instance.new("TextLabel")
+WarningLabel.Name = "WarningLabel"
+WarningLabel.Size = UDim2.new(1, -40, 0, 40)
+WarningLabel.Position = UDim2.new(0, 20, 0, 130)
+WarningLabel.BackgroundTransparency = 1
+WarningLabel.Text = "Farm Walk\n(In case it doesn't farm wins)"
+WarningLabel.Font = Enum.Font.GothamMedium
+WarningLabel.TextSize = 12
+WarningLabel.TextColor3 = Color3.fromRGB(255, 70, 70)
+WarningLabel.TextWrapped = true
+WarningLabel.Visible = false
+WarningLabel.Parent = ContentFrame
+
+-- =============================================================================
+-- ARRASTRE FLUIDO
+-- =============================================================================
+local dragging, dragInput, dragStart, startPos
+
+local function update(input)
+    local delta = input.Position - dragStart
+    MainFrame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+end
+
+TitleBar.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = MainFrame.Position
+
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then
+                dragging = false
+            end
+        end)
+    end
+end)
+
+TitleBar.InputChanged:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+        dragInput = input
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if input == dragInput and dragging then
+        update(input)
+    end
+end)
+
+-- =============================================================================
+-- MINIMIZAR / MAXIMIZAR
+-- =============================================================================
+MinimizeBtn.MouseButton1Click:Connect(function()
+    minimizado = not minimizado
+    if minimizado then
+        ContentFrame.Visible = false
+        MainFrame:TweenSize(UDim2.new(0, 340, 0, 50), Enum.EasingDirection.Out, Enum.EasingStyle.Quart, 0.2, true)
+        MinimizeBtn.Text = "+"
+    else
+        MainFrame:TweenSize(UDim2.new(0, 340, 0, 320), Enum.EasingDirection.Out, Enum.EasingStyle.Quart, 0.2, true, function()
+            ContentFrame.Visible = true
+        end)
+        MinimizeBtn.Text = "_"
+    end
+end)
+
+-- =============================================================================
+-- LÓGICA DEL AUTOFARM (CORREGIDA - ANTI-CRASH)
+-- =============================================================================
+local function comenzarFarm()
+    farmConnection = task.spawn(function()
+        while farmActivo do
+            local character = LocalPlayer.Character
+            if not character then
+                task.wait(0.5)
+                continue
+            end
+
+            local rootPart = character:FindFirstChild("HumanoidRootPart")
+            local humanoid = character:FindFirstChildOfClass("Humanoid")
+
+            if not rootPart or not humanoid then
+                task.wait(0.5)
+                continue
+            end
+
+            if humanoid.Health <= 0 then
+                farmActivo = false
+                AutoWinBtn.Text = "AutoWin: OFF"
+                AutoWinBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+                WarningLabel.Visible = false
+                crearNotificacion("AutoWin detenido: Personaje muerto", "advertencia")
+                break
+            end
+
+            local cframeDestino = obtenerDestino()
+
+            if cframeDestino and rootPart then
+                pcall(function()
+                    rootPart.CFrame = cframeDestino
+                end)
+            end
+
+            if humanoid then
+                pcall(function()
+                    humanoid:Move(Vector3.new(0, 0, -1), true)
+                end)
+            end
+
+            task.wait(CONFIG.TIEMPO_FARMEO)
+        end
+
+        farmConnection = nil
+    end)
+end
+
+local function detenerFarm()
+    farmActivo = false
+    if farmConnection then
+        pcall(function()
+            task.cancel(farmConnection)
+        end)
+        farmConnection = nil
+    end
+    local character = LocalPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        pcall(function()
+            humanoid:Move(Vector3.new(0, 0, 0), false)
+        end)
+    end
+end
+
+-- Reconectar farm al respawnear
+LocalPlayer.CharacterAdded:Connect(function()
+    if farmActivo then
+        task.wait(1)
+        if farmActivo then
+            comenzarFarm()
+            crearNotificacion("AutoWin reactivado tras respawn", "info")
+        end
+    end
+end)
+
+-- Evento del botón AutoWin
+AutoWinBtn.MouseButton1Click:Connect(function()
+    farmActivo = not farmActivo
+    if farmActivo then
+        AutoWinBtn.Text = "AutoWin: ON"
+        AutoWinBtn.BackgroundColor3 = Color3.fromRGB(35, 100, 50)
+        WarningLabel.Visible = true
+        crearNotificacion("AutoWin activado!", "exito")
+        comenzarFarm()
+    else
+        AutoWinBtn.Text = "AutoWin: OFF"
+        AutoWinBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+        WarningLabel.Visible = false
+        crearNotificacion("AutoWin desactivado", "info")
+        detenerFarm()
+    end
+end)
+
+-- Evento del botón FPS Booster
+FPSBtn.MouseButton1Click:Connect(function()
+    fpsBoosterActivo = not fpsBoosterActivo
+    if fpsBoosterActivo then
+        FPSBtn.Text = "FPS Booster: ON"
+        FPSBtn.BackgroundColor3 = Color3.fromRGB(35, 80, 120)
+        FPSStroke.Color = Color3.fromRGB(60, 150, 255)
+        activarFPSBooster()
+    else
+        FPSBtn.Text = "FPS Booster: OFF"
+        FPSBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+        FPSStroke.Color = Color3.fromRGB(70, 70, 85)
+        desactivarFPSBooster()
+    end
+end)
+
+-- Notificación de inicio
+crearNotificacion("ThiAez Menu cargado correctamente!", "exito")
